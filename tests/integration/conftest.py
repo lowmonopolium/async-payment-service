@@ -1,10 +1,13 @@
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from urllib.parse import quote
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
+from faststream.rabbit import RabbitBroker
 from sqlalchemy import Connection, pool, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -15,6 +18,13 @@ from sqlalchemy.ext.asyncio import (
 
 from payment_service.core.config import Settings
 from payment_service.db.session import create_session_factory
+from payment_service.messaging.broker import create_rabbit_broker
+from payment_service.messaging.topology import (
+    PAYMENTS_DEAD_LETTER_QUEUE,
+    PAYMENTS_NEW_QUEUE,
+    build_retry_queues,
+    declare_messaging_topology,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI_PATH = PROJECT_ROOT / "alembic.ini"
@@ -107,3 +117,52 @@ async def database_session(
 ) -> AsyncIterator[AsyncSession]:
     async with session_factory() as session:
         yield session
+
+
+def _ensure_test_rabbitmq_vhost() -> Settings:
+    base_settings = Settings(_env_file=None)
+    test_vhost_name = "payments_test"
+    encoded_vhost = quote(test_vhost_name, safe="")
+    management_base_url = f"http://{base_settings.rabbitmq_host}:15672/api"
+    auth = (base_settings.rabbitmq_user, base_settings.rabbitmq_password)
+
+    with httpx.Client(base_url=management_base_url, auth=auth, timeout=5.0) as client:
+        vhost_response = client.put(f"/vhosts/{encoded_vhost}")
+        vhost_response.raise_for_status()
+
+        encoded_user = quote(base_settings.rabbitmq_user, safe="")
+        permissions_response = client.put(
+            f"/permissions/{encoded_vhost}/{encoded_user}",
+            json={"configure": ".*", "write": ".*", "read": ".*"},
+        )
+        permissions_response.raise_for_status()
+
+    return base_settings.model_copy(update={"rabbitmq_vhost": test_vhost_name})
+
+
+@pytest.fixture(scope="session")
+def test_rabbitmq_settings() -> Settings:
+    return _ensure_test_rabbitmq_vhost()
+
+
+async def _purge_all_topology_queues(broker: RabbitBroker, settings: Settings) -> None:
+    all_queues = [
+        PAYMENTS_NEW_QUEUE,
+        PAYMENTS_DEAD_LETTER_QUEUE,
+        *build_retry_queues(settings.retry_delays_seconds),
+    ]
+    for queue_definition in all_queues:
+        declared_queue = await broker.declare_queue(queue_definition)
+        await declared_queue.purge()
+
+
+@pytest.fixture
+async def rabbit_broker(test_rabbitmq_settings: Settings) -> AsyncIterator[RabbitBroker]:
+    broker = create_rabbit_broker(test_rabbitmq_settings.rabbitmq_url)
+    async with broker:
+        await declare_messaging_topology(broker=broker, settings=test_rabbitmq_settings)
+        await _purge_all_topology_queues(broker=broker, settings=test_rabbitmq_settings)
+        try:
+            yield broker
+        finally:
+            await _purge_all_topology_queues(broker=broker, settings=test_rabbitmq_settings)
