@@ -1,3 +1,30 @@
+x-app-environment: &app-environment
+  APP_NAME: ${APP_NAME:-async-payment-service}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  API_KEY: ${API_KEY:-dev-secret-api-key}
+  API_HOST: 0.0.0.0
+  API_PORT: 8000
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_USER: ${POSTGRES_USER:-payments}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payments}
+  POSTGRES_DB: ${POSTGRES_DB:-payments}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: 5672
+  RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-guest}
+  RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/}
+  OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-0.5}
+  OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-50}
+  GATEWAY_MIN_DELAY_SECONDS: ${GATEWAY_MIN_DELAY_SECONDS:-2.0}
+  GATEWAY_MAX_DELAY_SECONDS: ${GATEWAY_MAX_DELAY_SECONDS:-5.0}
+  GATEWAY_SUCCESS_RATE: ${GATEWAY_SUCCESS_RATE:-0.9}
+  WEBHOOK_TIMEOUT_SECONDS: ${WEBHOOK_TIMEOUT_SECONDS:-5.0}
+  RETRY_MAX_ATTEMPTS: ${RETRY_MAX_ATTEMPTS:-3}
+  RETRY_DELAY_SECONDS_FIRST: ${RETRY_DELAY_SECONDS_FIRST:-2}
+  RETRY_DELAY_SECONDS_SECOND: ${RETRY_DELAY_SECONDS_SECOND:-4}
+  RETRY_DELAY_SECONDS_THIRD: ${RETRY_DELAY_SECONDS_THIRD:-8}
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -30,6 +57,69 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  migrations:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    command: ["uvicorn", "payment_service.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *app-environment
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  outbox-relay:
+    build: .
+    command: ["python", "-m", "payment_service.messaging.outbox_relay"]
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+  consumer:
+    build: .
+    command: ["python", "-m", "payment_service.messaging.consumer"]
+    environment: *app-environment
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    stop_grace_period: 15s
+    restart: unless-stopped
 
 volumes:
   postgres_data:
