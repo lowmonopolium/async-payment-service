@@ -137,7 +137,20 @@ def _ensure_test_rabbitmq_vhost() -> Settings:
         )
         permissions_response.raise_for_status()
 
-    return base_settings.model_copy(update={"rabbitmq_vhost": test_vhost_name})
+        for attempt_number in (1, 2, 3):
+            queue_name = quote(f"payments.retry.{attempt_number}", safe="")
+            delete_response = client.delete(f"/queues/{encoded_vhost}/{queue_name}")
+            if delete_response.status_code not in (204, 404):
+                delete_response.raise_for_status()
+
+    return base_settings.model_copy(
+        update={
+            "rabbitmq_vhost": test_vhost_name,
+            "retry_delay_seconds_first": 1,
+            "retry_delay_seconds_second": 1,
+            "retry_delay_seconds_third": 1,
+        }
+    )
 
 
 @pytest.fixture(scope="session")

@@ -28,3 +28,18 @@ class IdempotencyConflictError(PaymentServiceError):
         super().__init__(message)
         self.idempotency_key = idempotency_key
         self.message = message
+
+
+class WebhookDeliveryError(PaymentServiceError):
+    def __init__(
+        self,
+        webhook_url: str,
+        reason: str,
+        status_code: int | None = None,
+    ) -> None:
+        message = f"Failed to deliver webhook to '{webhook_url}': {reason}"
+        super().__init__(message)
+        self.webhook_url = webhook_url
+        self.reason = reason
+        self.status_code = status_code
+        self.message = message
